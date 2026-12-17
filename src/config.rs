@@ -345,7 +345,7 @@ fn bank_label(bank_idx: usize) -> String {
 
 fn parse_bank_label(label: &str) -> Option<usize> {
     let ch = label.chars().next()?.to_ascii_uppercase();
-    if ('A'..='Z').contains(&ch) {
+    if ch.is_ascii_uppercase() {
         Some((ch as u8 - b'A') as usize)
     } else {
         None

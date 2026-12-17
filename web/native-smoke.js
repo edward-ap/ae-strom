@@ -81,7 +81,7 @@ export async function runNativeSmoke(ui, bridge) {
   eqInputs[0].focus();
   check('EQ focus does not show value hints',eqControls.every(e=>!e.classList.contains('dui-trackbar--show-value')&&getComputedStyle(e.querySelector('.dui-trackbar__value')).display==='none'),{programmaticFocus:true,realOSInput:false});
   button('equalizer').focus();
-  ui.showPanel(null);
+  await ui.showPanel(null);
   const originalDispatch=bridge.dispatch;
   try {
     const status=document.querySelector('.radio-status');

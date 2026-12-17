@@ -104,11 +104,11 @@ impl LivePlayback {
                 let mut current: Option<(u64, AudioEngine, SessionMetadata)> = None;
                 let mut installed = 0;
                 loop {
-                    let desired = {
+                    let replace = {
                         let state = lock.lock().unwrap();
-                        (state.revision, state.shutdown, state.request.clone())
+                        state.shutdown || state.revision != installed
                     };
-                    if desired.1 || desired.0 != installed {
+                    if replace {
                         if let Some((_, engine, mut metadata)) = current.take() {
                             engine.request_stop();
                             metadata.request_stop();
@@ -167,16 +167,14 @@ impl LivePlayback {
                         }
                     }
                     let mut state = lock.lock().unwrap();
-                    if let Some((revision, engine, _)) = &current {
-                        if *revision == state.revision {
-                            let (status, error) = engine.playback_status();
-                            state.status = status;
-                            state.error = error;
-                            state.diagnostics = engine.diagnostics();
+                    // Only retire a failed worker after publishing that same error.
+                    // A failure racing this poll is picked up on the next wake.
+                    let terminal = current.as_ref().is_some_and(|(revision, engine, _)| {
+                        if *revision != state.revision {
+                            return false;
                         }
-                    }
-                    let terminal = current.as_ref().is_some_and(|(_, engine, _)| {
-                        engine.is_finished() && engine.playback_status().0 == "error"
+                        (state.status, state.error) = engine.playback_status();
+                        state.status == "error" && engine.is_finished()
                     });
                     if terminal {
                         drop(state);
@@ -305,5 +303,10 @@ impl Drop for LivePlayback {
 }
 
 pub fn worker_counts() -> serde_json::Value {
-    serde_json::json!({"http":crate::net::ACTIVE_REQUESTS.load(Ordering::Acquire),"metadata":crate::metadata::provider::ACTIVE_METADATA_WORKERS.load(Ordering::Acquire),"audio":crate::audio::engine::ACTIVE_AUDIO_WORKERS.load(Ordering::Acquire),"sessionOwners":ACTIVE_SESSION_OWNERS.load(Ordering::Acquire)})
+    serde_json::json!({
+        "http": crate::net::ACTIVE_REQUESTS.load(Ordering::Acquire),
+        "metadata": crate::metadata::provider::ACTIVE_METADATA_WORKERS.load(Ordering::Acquire),
+        "audio": crate::audio::engine::ACTIVE_AUDIO_WORKERS.load(Ordering::Acquire),
+        "sessionOwners": ACTIVE_SESSION_OWNERS.load(Ordering::Acquire),
+    })
 }

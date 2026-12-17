@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.4 — Internal cleanup & reliability — 2026-12-17
+
+- Preserve terminal playback errors when a worker finishes during a session poll.
+- Keep the PCM data callback independent of decoder locks. Reuse FFT and resampling buffers and keep per-connection timing separate from lifetime output counters.
+- Size PCM storage in samples and follow decoded channel and rate changes. Route resampler errors through normal reconnect handling.
+- Deliver successful actions once across native IPC. Ignore duplicate and stale UI revisions while retaining URL save acknowledgements.
+- Separate toolbar, Settings, EQ, keyboard and window layout code. Consolidate CSS and correct the asynchronous panel types.
+- Open Settings on the current playback bank, even after browsing another bank or switching to EQ.
+- Use the visible Settings bank for number-row and numeric keypad station shortcuts. When Settings is hidden, use the playback bank.
+
 ## 0.1.3 - 2026-11-10
 
 - Upgrade the pinned Tæt UI runtime from 0.6.0-rc.4 to 0.6.0-rc.7, including matching source provenance, CSS/fonts/licenses and public declarations.

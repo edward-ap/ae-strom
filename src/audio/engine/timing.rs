@@ -61,20 +61,6 @@ impl PlaybackTiming {
             self.decoded_audio_seconds += frames as f64 / f64::from(rate);
         }
     }
-    pub(super) fn output(&mut self, samples: usize, missing: usize, buffered: usize) {
-        let per_second = f64::from(self.output_sample_rate) * self.output_channels as f64;
-        if per_second == 0.0 {
-            return;
-        }
-        self.device_seconds += samples as f64 / per_second;
-        self.played_audio_seconds += (samples - missing) as f64 / per_second;
-        self.pcm_buffer_seconds = buffered as f64 / per_second;
-        self.underrun_samples += missing as u64;
-        self.underrun_seconds += missing as f64 / per_second;
-        if missing > 0 {
-            self.underrun_callbacks += 1;
-        }
-    }
 }
 
 #[cfg(test)]

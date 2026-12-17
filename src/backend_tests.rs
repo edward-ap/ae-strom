@@ -876,6 +876,32 @@ fn stop_routed(service: &mut session::LivePlayback) {
 }
 
 #[test]
+fn terminal_status_outlives_worker_retirement() {
+    let _serial = SERIAL.lock().unwrap();
+    let server = Server::new();
+    let mut service = session::LivePlayback::new_sink();
+    for _ in 0..3 {
+        play_routed(
+            &service,
+            server.path("/missing"),
+            StrategyHint {
+                r#type: String::new(),
+                url: String::new(),
+            },
+            Arc::new(Mutex::new(Vec::new())),
+        );
+        wait(
+            || service.diagnostics().engine.connections > 0 && !service.diagnostics().active,
+            Duration::from_secs(3),
+        );
+        let (status, error) = service.status();
+        assert_eq!(status, "error");
+        assert!(error.is_some());
+    }
+    stop_routed(&mut service);
+}
+
+#[test]
 fn audio_icy_uses_one_connection_and_overrides_even_an_explicit_json_hint() {
     let _serial = SERIAL.lock().unwrap();
     let server = Server::new();

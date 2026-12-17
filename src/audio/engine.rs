@@ -1,7 +1,6 @@
-use super::dsp::{apply_volume, EqRuntimeState, EqSettings, SpectrumAnalyzer};
+use super::dsp::{EqRuntimeState, EqSettings, SpectrumAnalyzer};
 use cpal::traits::StreamTrait;
 use ringbuf::{HeapConsumer, HeapProducer, HeapRb};
-use rubato::{FftFixedInOut, Resampler};
 use serde::Serialize;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +19,10 @@ use thiserror::Error;
 mod adts_clock;
 mod container_metadata;
 use container_metadata::ContainerMetadata;
+mod output;
+mod pcm;
+use output::Output;
+use pcm::Pcm;
 mod timing;
 pub use crate::net::HttpBufferStats;
 pub(crate) use adts_clock::AdtsClock;
@@ -48,7 +51,6 @@ pub enum StreamMetadataEvent {
 pub type StreamMetadataSink = Arc<dyn Fn(StreamMetadataEvent) + Send + Sync>;
 
 // Global master attenuation to reduce overall loudness independently of UI slider.
-// 0.7 means ~30% quieter output compared to previous builds.
 const MASTER_ATTENUATION: f32 = 0.5;
 pub static ACTIVE_AUDIO_WORKERS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -88,7 +90,9 @@ fn http_setup_error(error: &std::io::Error) -> EngineError {
 
 /// Thin wrapper to adapt a streaming reader into Symphonia's MediaSource.
 struct HttpSource<R: Read + Send> {
-    reader: R,
+    // MediaSource requires Sync. A reader may only be Send (e.g. a channel).
+    // Read has exclusive access, so get_mut never locks the reader.
+    reader: Mutex<R>,
     adts: Option<AdtsClock>,
     inner: Arc<Mutex<InnerState>>,
     request_id: u64,
@@ -96,7 +100,7 @@ struct HttpSource<R: Read + Send> {
 
 impl<R: Read + Send> Read for HttpSource<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let read = self.reader.read(buf)?;
+        let read = self.reader.get_mut().unwrap().read(buf)?;
         if let Some(clock) = &mut self.adts {
             let before = (clock.stats.sample_rate, clock.stats.format_changes);
             clock.feed(&buf[..read]);
@@ -123,7 +127,6 @@ impl<R: Read + Send> Seek for HttpSource<R> {
     }
 }
 
-unsafe impl<R: Read + Send> Sync for HttpSource<R> {}
 impl<R: Read + Send> symphonia::core::io::MediaSource for HttpSource<R> {
     fn is_seekable(&self) -> bool {
         false
@@ -172,10 +175,8 @@ impl EngineError {
 struct InnerState {
     stop_flag: bool,
     handle: Option<thread::JoinHandle<()>>,
-    volume: u8,
-    muted: bool,
+    output: Arc<Output>,
     target_eq: EqSettings,
-    spectrum_analyzer: Option<SpectrumAnalyzer>,
     spectrum_levels: [f32; 5],
     is_playing: bool,
     status: String,
@@ -198,7 +199,9 @@ impl Drop for TimingClock {
                 state.diagnostics.timing.wall_seconds = started.elapsed().as_secs_f64();
             }
             state.diagnostics.timing.active = false;
-            (state.diagnostics.timing.clone(), state.http_timing.clone())
+            let mut diagnostics = state.diagnostics.clone();
+            state.output.snapshot(&mut diagnostics);
+            (diagnostics.timing, state.http_timing.clone())
         };
         if let Some(http) = http {
             timing.http = http.snapshot();
@@ -232,19 +235,16 @@ struct PlaybackContext {
     container_metadata: ContainerMetadata,
     decoder: Option<Box<dyn Decoder>>,
     track_id: u32,
-    in_channels: usize,
     out_sample_rate: usize,
     out_channels: usize,
     stream_config: cpal::StreamConfig,
     sample_format: cpal::SampleFormat,
-    resampler: Option<FftFixedInOut<f32>>,
     ring_producer: HeapProducer<f32>,
     ring_consumer: Option<HeapConsumer<f32>>,
     eq_state: EqRuntimeState,
-    spectrum: Option<SpectrumAnalyzer>,
-    needs_channel_map: bool,
-    current_in_rate: usize,
-    in_channel_buffers: Vec<Vec<f32>>,
+    spectrum: SpectrumAnalyzer,
+    pcm: Pcm,
+    output: Arc<Output>,
     output_device: Option<cpal::Device>,
     headless: bool,
     packet_time_base: Option<TimeBase>,
@@ -263,10 +263,8 @@ impl Default for AudioEngine {
             inner: Arc::new(Mutex::new(InnerState {
                 stop_flag: false,
                 handle: None,
-                volume: 50,
-                muted: false,
+                output: Arc::new(Output::new()),
                 target_eq: EqSettings::default(),
-                spectrum_analyzer: None,
                 spectrum_levels: [0.0; 5],
                 is_playing: false,
                 status: "stopped".into(),
@@ -313,7 +311,6 @@ impl AudioEngine {
             .map_err(|e| EngineError::Decoder(e.to_string()))?;
 
         let in_sample_rate = track.codec_params.sample_rate.unwrap_or(48_000) as usize;
-        let in_channels = track.codec_params.channels.map(|c| c.count()).unwrap_or(2) as usize;
         ctx.packet_time_base = track.codec_params.time_base;
         {
             let mut state = inner.lock().unwrap();
@@ -330,23 +327,9 @@ impl AudioEngine {
 
         ctx.decoder = Some(decoder);
         ctx.track_id = track.id;
-        ctx.in_channels = in_channels;
-        ctx.current_in_rate = in_sample_rate;
-        ctx.needs_channel_map = in_channels != ctx.out_channels;
-        ctx.in_channel_buffers = vec![Vec::new(); in_channels];
-        ctx.resampler = if in_sample_rate != ctx.out_sample_rate {
-            Some(
-                FftFixedInOut::<f32>::new(
-                    in_sample_rate,
-                    ctx.out_sample_rate,
-                    BASE_FRAME_SIZE,
-                    in_channels,
-                )
-                .map_err(|e| EngineError::Resampler(e.to_string()))?,
-            )
-        } else {
-            None
-        };
+        // Reconfigure on the first decoded buffer. AAC can report a different
+        // sample rate or channel count from the container's initial declaration.
+        ctx.pcm = Pcm::default();
 
         let eq_target = {
             let st = inner.lock().unwrap();
@@ -362,7 +345,7 @@ impl AudioEngine {
         Self::default()
     }
 
-    /// Opt-in passive clock diagnostics for the console capture client.
+    /// Opt in to per-connection clock diagnostics.
     pub fn new_with_timing() -> Self {
         let engine = Self::new();
         engine.inner.lock().unwrap().timing_enabled = true;
@@ -383,6 +366,7 @@ impl AudioEngine {
     pub fn diagnostics(&self) -> Diagnostics {
         let state = self.inner.lock().unwrap();
         let mut diagnostics = state.diagnostics.clone();
+        state.output.snapshot(&mut diagnostics);
         if let Some(started) = state.timing_started {
             diagnostics.timing.wall_seconds = started.elapsed().as_secs_f64();
         }
@@ -411,14 +395,22 @@ impl AudioEngine {
 
     /// Set volume (0-100) to be applied on the playback thread.
     pub fn set_volume(&self, volume: u8) {
-        let mut state = self.inner.lock().unwrap();
-        state.volume = volume;
+        self.inner
+            .lock()
+            .unwrap()
+            .output
+            .volume
+            .store(volume, Ordering::Relaxed);
     }
 
     /// Mute/unmute playback.
     pub fn set_muted(&self, muted: bool) {
-        let mut state = self.inner.lock().unwrap();
-        state.muted = muted;
+        self.inner
+            .lock()
+            .unwrap()
+            .output
+            .muted
+            .store(muted, Ordering::Relaxed);
     }
 
     /// Latest spectrum levels used by the UI.
@@ -442,7 +434,7 @@ impl AudioEngine {
     /// Apply EQ settings from UI/state.
     pub fn set_eq_settings(&self, settings: EqSettings) {
         let mut state = self.inner.lock().unwrap();
-        state.target_eq = settings.clone();
+        state.target_eq = settings;
     }
 
     /// Start playback for a given URL (spawns worker thread).
@@ -466,20 +458,13 @@ impl AudioEngine {
         if let Some(handle) = state.handle.take() {
             drop(state);
             let _ = handle.join();
-            let mut state = self.inner.lock().unwrap();
-            state.stop_flag = false;
-            state.status = "stopped".into();
-            state.last_error = None;
-            state.is_playing = false;
-            state.spectrum_analyzer = None;
-            state.spectrum_levels = [0.0; 5];
-        } else {
-            state.status = "stopped".into();
-            state.last_error = None;
-            state.is_playing = false;
-            state.spectrum_analyzer = None;
-            state.spectrum_levels = [0.0; 5];
+            state = self.inner.lock().unwrap();
         }
+        state.stop_flag = false;
+        state.status = "stopped".into();
+        state.last_error = None;
+        state.is_playing = false;
+        state.spectrum_levels = [0.0; 5];
     }
 
     fn start_playback_thread(&self, url: String, on_metadata: Option<StreamMetadataSink>) {
@@ -576,7 +561,6 @@ impl AudioEngine {
             if st.status != "error" {
                 st.status = "stopped".into();
             }
-            st.spectrum_analyzer = None;
             st.spectrum_levels = [0.0; 5];
             st.stop_flag = false;
         });
@@ -585,10 +569,7 @@ impl AudioEngine {
         state.handle = Some(handle);
     }
 
-    fn begin_loop(
-        inner: &Arc<Mutex<InnerState>>,
-        spectrum: Option<SpectrumAnalyzer>,
-    ) -> Option<PlaybackLoopExit> {
+    fn begin_loop(inner: &Arc<Mutex<InnerState>>) -> Option<PlaybackLoopExit> {
         let mut state = inner.lock().unwrap();
         if state.stop_flag {
             return Some(PlaybackLoopExit::Stopped);
@@ -600,7 +581,6 @@ impl AudioEngine {
         state.status = "playing".into();
         state.last_error = None;
         state.spectrum_levels = [0.; 5];
-        state.spectrum_analyzer = spectrum;
         if state.timing_enabled {
             state.timing_started = Some(Instant::now());
             state.diagnostics.timing.active = true;
@@ -651,55 +631,15 @@ impl AudioEngine {
     }
 }
 
-fn fill_output_from_ring_buffer(
-    output: &mut [f32],
-    inner: &Arc<Mutex<InnerState>>,
-    consumer: &mut HeapConsumer<f32>,
-) {
-    let gain = {
-        let state = inner.lock().unwrap();
-        if state.muted {
-            0.0
-        } else {
-            ((state.volume as f32) / 100.0) * MASTER_ATTENUATION
-        }
-    };
-
-    let mut missing = 0;
-    for sample in output.iter_mut() {
-        if let Some(s) = consumer.pop() {
-            *sample = s;
-        } else {
-            *sample = 0.0;
-            missing += 1;
-        }
-    }
-
-    apply_volume(output, gain);
-    let mut state = inner.lock().unwrap();
-    state.diagnostics.output_callbacks += 1;
-    state.diagnostics.output_samples += output.len() as u64;
-    if state.timing_enabled {
-        state
-            .diagnostics
-            .timing
-            .output(output.len(), missing, consumer.len());
-    }
-    state.diagnostics.non_silent_samples += output.iter().filter(|s| s.abs() > 1e-7).count() as u64;
-    state.diagnostics.peak = output
-        .iter()
-        .fold(state.diagnostics.peak, |peak, s| peak.max(s.abs()));
-}
-
 impl AudioEngine {
     /// Build playback context by opening the stream URL and initializing audio components.
     ///
-    /// Creates the decoder, resampler (if needed), ring buffer, EQ state, and spectrum analyzer.
+    /// Creates the decoder, ring buffer, EQ state, and spectrum analyzer.
     /// This method handles HTTP streaming, codec probing, and device configuration.
     ///
     /// # Errors
     /// Returns `EngineError` if HTTP request fails, codec probing fails, no audio track is found,
-    /// decoder creation fails, no output device is available, or resampler initialization fails.
+    /// decoder creation fails or no output device is available.
     fn build_playback_context(
         inner: &Arc<Mutex<InnerState>>,
         url: &str,
@@ -751,6 +691,7 @@ impl AudioEngine {
                 .is_some_and(|ct| ct.to_ascii_lowercase().contains("aac"));
         {
             let mut state = inner.lock().unwrap();
+            state.output.reset_clock();
             state.diagnostics.timing = PlaybackTiming {
                 connection: state.diagnostics.connections,
                 request_id,
@@ -774,7 +715,7 @@ impl AudioEngine {
             }),
         );
         let source = HttpSource {
-            reader,
+            reader: Mutex::new(reader),
             adts: observe_adts.then(AdtsClock::default),
             inner: inner.clone(),
             request_id,
@@ -834,7 +775,7 @@ impl AudioEngine {
             state.diagnostics.timing.output_channels = out_channels;
         }
 
-        let rb = HeapRb::<f32>::new(out_sample_rate * out_channels as usize / 2);
+        let rb = HeapRb::<f32>::new(out_sample_rate * out_channels / 2);
         let (ring_producer, ring_consumer) = rb.split();
 
         let eq_target = {
@@ -847,19 +788,16 @@ impl AudioEngine {
             container_metadata,
             decoder: None,
             track_id: 0,
-            in_channels: 0,
             out_sample_rate,
             out_channels,
             stream_config,
             sample_format,
-            resampler: None,
             ring_producer,
             ring_consumer: Some(ring_consumer),
             eq_state: EqRuntimeState::new(eq_target, out_channels, out_sample_rate as f32),
-            spectrum: Some(SpectrumAnalyzer::new(out_sample_rate as u32)),
-            needs_channel_map: false,
-            current_in_rate: out_sample_rate,
-            in_channel_buffers: Vec::new(),
+            spectrum: SpectrumAnalyzer::new(out_sample_rate as u32),
+            pcm: Pcm::default(),
+            output: inner.lock().unwrap().output.clone(),
             output_device,
             headless,
             packet_time_base: None,
@@ -891,7 +829,8 @@ impl AudioEngine {
             .ring_consumer
             .take()
             .ok_or_else(|| EngineError::StreamBuild("ring consumer missing".into()))?;
-        let inner_for_stream = inner.clone();
+        let output = ctx.output.clone();
+        let timed = ctx.collect_timing;
         let inner_for_error = inner.clone();
         let stream = match ctx.sample_format {
             cpal::SampleFormat::F32 => ctx
@@ -901,7 +840,7 @@ impl AudioEngine {
                 .build_output_stream(
                     &ctx.stream_config,
                     move |data: &mut [f32], _| {
-                        fill_output_from_ring_buffer(data, &inner_for_stream, &mut consumer);
+                        output.fill(data, &mut consumer, timed);
                     },
                     move |error| {
                         if let Ok(mut state) = inner_for_error.lock() {
@@ -927,31 +866,21 @@ impl AudioEngine {
     /// to the ring buffer for output. Runs until stop flag is set or stream ends.
     ///
     /// The loop also smoothly transitions EQ settings when the target changes.
-    #[allow(clippy::needless_range_loop)]
     fn playback_loop(
         inner: Arc<Mutex<InnerState>>,
         mut ctx: PlaybackContext,
         _stream: Option<cpal::Stream>,
     ) -> PlaybackLoopExit {
-        use symphonia::core::audio::SampleBuffer;
         use symphonia::core::errors::Error as SymphError;
 
-        let mut sample_buf: Option<SampleBuffer<f32>> = None;
-
-        if let Some(exit) = Self::begin_loop(&inner, ctx.spectrum.take()) {
+        if let Some(exit) = Self::begin_loop(&inner) {
             return exit;
         }
         let _timing_clock = ctx.collect_timing.then(|| TimingClock(inner.clone()));
 
         loop {
-            {
-                let state = inner.lock().unwrap();
-                if state.stop_flag {
-                    return PlaybackLoopExit::Stopped;
-                }
-                if state.output_failed {
-                    return PlaybackLoopExit::Reconnect;
-                }
+            if let Some(exit) = Self::interruption(&inner) {
+                return exit;
             }
 
             let next = ctx.format.next_packet();
@@ -973,7 +902,6 @@ impl AudioEngine {
                             format!("Decoder reset failed: {err}"),
                         );
                     }
-                    sample_buf = None;
                     continue;
                 }
                 Err(err) => {
@@ -1022,7 +950,6 @@ impl AudioEngine {
                             format!("Decoder reset failed: {err}"),
                         );
                     }
-                    sample_buf = None;
                     continue;
                 }
                 Err(err) => {
@@ -1049,168 +976,62 @@ impl AudioEngine {
                 log::debug!(target: "ae_strom::http_trace", "{}", serde_json::json!({"event":"decoded_format","sampleRate":decoded.spec().rate,"channels":decoded.spec().channels.count(),"packetTimeBaseNumer":ctx.packet_time_base.map(|tb| tb.numer),"packetTimeBaseDenom":ctx.packet_time_base.map(|tb| tb.denom)}));
             }
 
-            if sample_buf
-                .as_ref()
-                .map(|b| b.capacity() < decoded.capacity())
-                .unwrap_or(true)
-            {
-                sample_buf = Some(SampleBuffer::<f32>::new(
-                    decoded.capacity() as u64,
-                    *decoded.spec(),
-                ));
+            if let Err(e) = ctx.pcm.decode(decoded, ctx.out_sample_rate) {
+                return Self::reconnect_with_error(&inner, e.to_string());
             }
-
-            let sb = sample_buf.as_mut().unwrap();
-            let decoded_rate = decoded.spec().rate as usize;
-            sb.copy_interleaved_ref(decoded);
-            let samples = sb.samples();
-            let n_frames = samples.len() / ctx.in_channels;
-
-            if decoded_rate != ctx.current_in_rate {
-                ctx.current_in_rate = decoded_rate;
-                ctx.resampler = if ctx.current_in_rate != ctx.out_sample_rate {
-                    Some(
-                        FftFixedInOut::<f32>::new(
-                            ctx.current_in_rate,
-                            ctx.out_sample_rate,
-                            BASE_FRAME_SIZE,
-                            ctx.in_channels,
-                        )
-                        .expect("Failed to recreate resampler"),
-                    )
-                } else {
-                    None
-                };
-                for buf in &mut ctx.in_channel_buffers {
-                    buf.clear();
-                }
-            }
-
-            for ch in 0..ctx.in_channels {
-                ctx.in_channel_buffers[ch].reserve(n_frames);
-            }
-
-            for frame_idx in 0..n_frames {
-                for ch in 0..ctx.in_channels {
-                    let s = samples[frame_idx * ctx.in_channels + ch];
-                    ctx.in_channel_buffers[ch].push(s);
-                }
-            }
-
             loop {
-                let needed_in = ctx
-                    .resampler
-                    .as_ref()
-                    .map(|r| r.input_frames_next())
-                    .unwrap_or(BASE_FRAME_SIZE);
-
-                if ctx
-                    .in_channel_buffers
-                    .iter()
-                    .any(|buf| buf.len() < needed_in)
-                {
-                    break;
+                match ctx.pcm.next_block(ctx.out_channels) {
+                    Ok(false) => break,
+                    Ok(true) => {}
+                    Err(e) => return Self::reconnect_with_error(&inner, e.to_string()),
                 }
-
-                let mut input_slices: Vec<&[f32]> = Vec::with_capacity(ctx.in_channels);
-                for ch in 0..ctx.in_channels {
-                    input_slices.push(&ctx.in_channel_buffers[ch][..needed_in]);
-                }
-
-                let out_slices: Vec<Vec<f32>> = if let Some(resampler) = ctx.resampler.as_mut() {
-                    resampler
-                        .process(&input_slices, None)
-                        .expect("Resample failed")
-                } else {
-                    input_slices.iter().map(|s| s.to_vec()).collect()
-                };
-
-                for ch in 0..ctx.in_channels {
-                    let buf = &mut ctx.in_channel_buffers[ch];
-                    buf.drain(..needed_in);
-                }
-                if ctx.collect_timing {
-                    let mut state = inner.lock().unwrap();
-                    state.diagnostics.timing.resampler_input_seconds +=
-                        needed_in as f64 / ctx.current_in_rate as f64;
-                    state.diagnostics.timing.generated_output_seconds +=
-                        out_slices[0].len() as f64 / ctx.out_sample_rate as f64;
-                    state.diagnostics.timing.input_buffer_seconds =
-                        ctx.in_channel_buffers[0].len() as f64 / ctx.current_in_rate as f64;
-                }
-
-                let mut mapped: Vec<&[f32]> = Vec::with_capacity(ctx.out_channels);
-                if !ctx.needs_channel_map {
-                    for ch in 0..ctx.out_channels {
-                        mapped.push(&out_slices[ch]);
-                    }
-                } else if ctx.in_channels == 1 && ctx.out_channels == 2 {
-                    mapped.push(&out_slices[0]);
-                    mapped.push(&out_slices[0]);
-                } else {
-                    for ch in 0..ctx.out_channels {
-                        let src = if ch < ctx.in_channels {
-                            ch
-                        } else {
-                            ctx.in_channels - 1
-                        };
-                        mapped.push(&out_slices[src]);
-                    }
-                }
-
-                if let Ok(st) = inner.lock() {
-                    ctx.eq_state.update_target(&st.target_eq);
-                }
-
-                ctx.eq_state.smooth(ctx.out_sample_rate as f32);
-
-                let out_frames = mapped[0].len();
-                let mut interleaved: Vec<f32> = Vec::with_capacity(out_frames * ctx.out_channels);
-                let mut mono_chunk: Vec<f32> = Vec::with_capacity(out_frames);
-
-                for i in 0..out_frames {
-                    let mut mono_acc = 0.0f32;
-                    for ch in 0..ctx.out_channels {
-                        let s = mapped[ch][i];
-                        interleaved.push(s);
-                        mono_acc += s;
-                    }
-                    mono_chunk.push(mono_acc / ctx.out_channels as f32);
-                }
-
-                ctx.eq_state.apply_eq(&mut interleaved, ctx.out_channels);
-
-                inner.lock().unwrap().diagnostics.decoded_samples += interleaved.len() as u64;
-                for part in interleaved.chunks(2048) {
-                    for sample in part {
-                        loop {
-                            if ctx.ring_producer.push(*sample).is_ok() {
-                                break;
-                            }
-                            if let Some(exit) = Self::interruption(&inner) {
-                                return exit;
-                            }
-                            thread::sleep(Duration::from_millis(5));
-                        }
-                    }
-                    if ctx.headless {
-                        let mut output = vec![0.0; part.len()];
-                        fill_output_from_ring_buffer(
-                            &mut output,
-                            &inner,
-                            ctx.ring_consumer.as_mut().unwrap(),
-                        );
-                    }
-                }
-
-                if let Ok(mut inner) = inner.lock() {
-                    if let Some(analyzer) = inner.spectrum_analyzer.as_mut() {
-                        analyzer.push_block(&mono_chunk);
-                        inner.spectrum_levels = analyzer.levels();
-                    }
+                if let Err(exit) = ctx.write_block(&inner) {
+                    return exit;
                 }
             }
         }
+    }
+}
+
+impl PlaybackContext {
+    fn write_block(&mut self, inner: &Arc<Mutex<InnerState>>) -> Result<(), PlaybackLoopExit> {
+        let pcm = &mut self.pcm;
+        {
+            let mut state = inner.lock().unwrap();
+            if self.collect_timing {
+                pcm.record_timing(&mut state.diagnostics.timing, self.out_sample_rate);
+            }
+            state.diagnostics.decoded_samples += pcm.samples.len() as u64;
+            self.eq_state.update_target(&state.target_eq);
+        }
+        self.eq_state.smooth(self.out_sample_rate as f32);
+        self.eq_state.apply_eq(&mut pcm.samples, self.out_channels);
+
+        for part in pcm.samples.chunks(2048) {
+            let mut pending = part;
+            while !pending.is_empty() {
+                let written = self.ring_producer.push_slice(pending);
+                pending = &pending[written..];
+                if !pending.is_empty() {
+                    if let Some(exit) = AudioEngine::interruption(inner) {
+                        return Err(exit);
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            if self.headless {
+                let mut data = [0.0; 2048];
+                self.output.fill(
+                    &mut data[..part.len()],
+                    self.ring_consumer.as_mut().unwrap(),
+                    self.collect_timing,
+                );
+            }
+        }
+
+        self.spectrum.push_block(&pcm.mono);
+        inner.lock().unwrap().spectrum_levels = self.spectrum.levels();
+        Ok(())
     }
 }
 
@@ -1252,14 +1073,15 @@ mod backpressure_regression {
             let mut state = engine.inner.lock().unwrap();
             state.diagnostics.timing.output_sample_rate = 48000;
             state.diagnostics.timing.output_channels = 2;
-            state.muted = true;
+            state.output.muted.store(true, Ordering::Relaxed);
         }
         let (mut producer, mut consumer) = HeapRb::<f32>::new(8).split();
         for sample in [0.0, 0.0, 1.0, 1.0] {
             producer.push(sample).unwrap();
         }
         let mut output = [42.0; 8];
-        fill_output_from_ring_buffer(&mut output, &engine.inner, &mut consumer);
+        let sink = engine.inner.lock().unwrap().output.clone();
+        sink.fill(&mut output, &mut consumer, true);
         assert_eq!(output, [0.0; 8]);
         let t = engine.diagnostics().timing;
         assert_eq!(t.underrun_samples, 4);
@@ -1269,6 +1091,28 @@ mod backpressure_regression {
         assert!((t.underrun_seconds - 4.0 / 96000.0).abs() < 1e-12);
     }
     #[test]
+    fn callback_runs_with_engine_locked_and_resets_only_connection_clocks() {
+        let engine = AudioEngine::new_sink();
+        engine.set_volume(100);
+        let (mut producer, mut consumer) = HeapRb::<f32>::new(8).split();
+        producer.push_slice(&[1.0, -0.75]);
+        let mut data = [0.0; 4];
+        let mut state = engine.inner.lock().unwrap();
+        state.diagnostics.timing.output_sample_rate = 48000;
+        state.diagnostics.timing.output_channels = 2;
+        state.output.fill(&mut data, &mut consumer, true);
+        assert_eq!(data, [0.5, -0.375, 0., 0.]);
+        state.output.reset_clock();
+        drop(state);
+        let d = engine.diagnostics();
+        assert_eq!(d.output_samples, 4);
+        assert_eq!(d.non_silent_samples, 2);
+        assert_eq!(d.peak, 0.5);
+        assert_eq!(d.timing.device_seconds, 0.);
+        assert_eq!(d.timing.underrun_samples, 0);
+    }
+
+    #[test]
     fn output_failure_interrupts_a_full_ring_and_stop_wins() {
         let engine = AudioEngine::new_sink();
         let mut ring = HeapRb::<f32>::new(1);
@@ -1276,7 +1120,7 @@ mod backpressure_regression {
         assert!(ring.push(2.).is_err());
         engine.inner.lock().unwrap().output_failed = true;
         assert_eq!(
-            AudioEngine::begin_loop(&engine.inner, None),
+            AudioEngine::begin_loop(&engine.inner),
             Some(PlaybackLoopExit::Reconnect)
         );
         assert!(!engine.is_playing());

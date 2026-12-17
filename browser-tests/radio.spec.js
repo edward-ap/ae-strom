@@ -56,6 +56,65 @@ test('browsed bank is independent, physical key and editor/default guards',async
  expect(await page.evaluate(()=>window.radioPreview.bridge.actions.length)).toBe(after);
 });
 
+test('opening Settings returns to the playback bank without changing playback', async ({ page }) => {
+  const click = name => page.getByRole('button', { name, exact: true }).click();
+  const expectB6 = async () => {
+    await expect(page.getByRole('button', { name: 'Browse bank B', exact: true })).toHaveAttribute('aria-pressed', 'true');
+    await expect(input(page, 5)).toHaveValue('Synthetic station 16');
+    await expect(page.getByRole('radio', { name: 'Play station 6' })).toHaveAttribute('aria-checked', 'true');
+  };
+  await click('Play');
+  await page.keyboard.press('KeyB');
+  await page.keyboard.press('Digit6');
+  const before = (await state(page)).snapshot;
+  await click('Station settings');
+  await click('Browse bank A');
+  await page.evaluate(() => window.radioPreview.bridge.update({ displayTitle: 'Next track' }));
+  await expect(input(page, 5)).toHaveValue('Synthetic station 6');
+  await click('Station settings');
+  await click('Station settings');
+  await expectB6();
+  await click('Browse bank Z');
+  await click('Equalizer');
+  await click('Station settings');
+  await expectB6();
+  expect((await state(page)).snapshot).toMatchObject({
+    activeBank: 1, activeSlot: 5, requestedPlaying: true, generation: before.generation
+  });
+});
+
+test('slot shortcuts follow the browsed bank only while Settings is visible', async ({ page }) => {
+  const click = name => page.getByRole('button', { name, exact: true }).click();
+  const channel = async (bank, slot) => {
+    expect((await state(page)).snapshot).toMatchObject({ activeBank: bank, activeSlot: slot, requestedPlaying: true });
+  };
+  await click('Play');
+  await click('Station settings');
+  await click('Browse bank B');
+  await channel(0, 0); // Browsing alone leaves A-1 playing.
+  await page.keyboard.press('Digit6');
+  await channel(1, 5);
+  await expect(page.getByRole('radio', { name: 'Play station 6' })).toHaveAttribute('aria-checked', 'true');
+
+  await click('Browse bank C');
+  await input(page, 0).press('Digit7');
+  await channel(1, 5);
+  await click('Collapse player');
+  await page.keyboard.press('Digit2');
+  await channel(1, 1);
+  await click('Expand player');
+  await page.keyboard.press('Numpad0');
+  await channel(2, 9);
+
+  await click('Browse bank D');
+  await click('Equalizer');
+  await page.keyboard.press('Numpad3');
+  await channel(2, 2);
+  await click('Equalizer');
+  await page.keyboard.press('Digit4');
+  await channel(2, 3);
+});
+
 test('EQ assignment, 11 real vertical controls, custom save/delete',async({page},testInfo)=>{
  await page.getByRole('button',{name:'Equalizer',exact:true}).click();const sliders=page.locator('.eq-sliders input[type=range]');await expect(sliders).toHaveCount(11);
  await expect(sliders.first()).toHaveAttribute('aria-orientation','vertical');await expect(sliders.first()).toHaveAttribute('min','-15');await expect(sliders.first()).toHaveAttribute('max','15');

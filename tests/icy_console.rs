@@ -21,6 +21,9 @@ struct Fixture {
     dir: PathBuf,
 }
 fn serve(mut socket: TcpStream, number: usize, stop: Arc<AtomicBool>) {
+    // Windows can inherit nonblocking mode from the listener. Only accept()
+    // is polled. Fragmented writes below must honor the socket timeouts.
+    socket.set_nonblocking(false).unwrap();
     socket
         .set_read_timeout(Some(Duration::from_millis(100)))
         .unwrap();
@@ -44,16 +47,24 @@ fn serve(mut socket: TcpStream, number: usize, stop: Arc<AtomicBool>) {
     assert!(String::from_utf8_lossy(&request)
         .to_ascii_lowercase()
         .contains("icy-metadata: 1"));
-    let header = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nicy-name: Synthetic Radio\r\nicy-metaint: 16\r\nSessionId: synthetic-{number}\r\n\r\n");
-    if socket.write_all(header.as_bytes()).is_err() {
-        return;
-    }
     let mut block = vec![0u8; 16];
     let raw = format!("StreamTitle='Track {number}';");
     let mut meta = raw.into_bytes();
     meta.resize(32, 0);
     block.push(2);
     block.extend(meta);
+    // The first response is exactly one ICY block. Frame its EOF at the HTTP
+    // layer so a Windows TCP close cannot race delivery of the final bytes.
+    // Subsequent sessions remain open-ended streams.
+    let length = if number == 1 {
+        format!("Content-Length: {}\r\n", block.len())
+    } else {
+        String::new()
+    };
+    let header = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n{length}icy-name: Synthetic Radio\r\nicy-metaint: 16\r\nSessionId: synthetic-{number}\r\n\r\n");
+    if socket.write_all(header.as_bytes()).is_err() {
+        return;
+    }
     while !stop.load(Ordering::Acquire) {
         // Fragmented reads must preserve exact block framing and raw text.
         for part in block.chunks(3) {
@@ -62,8 +73,12 @@ fn serve(mut socket: TcpStream, number: usize, stop: Arc<AtomicBool>) {
             }
         }
         if number == 1 {
+            // Let the peer consume the response and close first. The read is
+            // bounded even if the client fails to honor Content-Length.
+            let _ = socket.set_read_timeout(Some(Duration::from_secs(1)));
+            let _ = socket.read(&mut one);
             return;
-        } // Simulate a station's deliberate track-boundary EOF.
+        }
         thread::sleep(Duration::from_millis(100));
     }
 }
@@ -161,12 +176,20 @@ fn legacy_peek_logs_headers_raw_blocks_eof_reconnect_and_clean_shutdown_without_
     ));
     let data: Vec<_> = records.iter().map(|r| &r["data"]).collect();
     assert!(fixture.count.load(Ordering::Acquire) >= 2);
-    assert!(data
-        .iter()
-        .any(|d| d["event"] == "http_headers" && d["headers"].to_string().contains("synthetic-1")));
-    assert!(data.iter().any(|d| d["event"] == "icy_block"
-        && d["raw"] == "StreamTitle='Track 1';"
-        && d["audioBytes"] == 16));
+    assert!(
+        data.iter()
+            .any(|d| d["event"] == "http_headers"
+                && d["headers"].to_string().contains("synthetic-1")),
+        "missing first session headers, initial events: {:#?}",
+        &data[..data.len().min(12)]
+    );
+    assert!(
+        data.iter().any(|d| d["event"] == "icy_block"
+            && d["raw"] == "StreamTitle='Track 1';"
+            && d["audioBytes"] == 16),
+        "missing block: {:#?}",
+        &data[..data.len().min(12)]
+    );
     assert!(data
         .iter()
         .any(|d| d["event"] == "http_end" && d["reason"] == "eof"));

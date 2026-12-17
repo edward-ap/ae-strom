@@ -76,7 +76,7 @@ cargo test --release --locked --doc
 cargo clippy --release --locked --all-targets
 ```
 
-Browser installation is separate from WebView2 and is needed only for browser tests. npm test covers syntax/types/pinned vendor and 112 synthetic browser checks at 100/150% scaling. The current inherited Clippy warnings mean warnings-as-errors is not a passing gate. `npm run preview` starts a synthetic browser preview. Optional test helpers/examples are built with `--bins --examples`; they are not runtime application dependencies.
+Browser installation is separate from WebView2 and is needed only for browser tests. npm test covers syntax/types/pinned vendor and synthetic browser checks at 100/150% scaling. `npm run preview` starts a synthetic browser preview. Optional test helpers/examples are built with `--bins --examples`; they are not runtime application dependencies.
 
 ## Application icon generation
 

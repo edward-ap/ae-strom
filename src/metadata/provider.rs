@@ -256,28 +256,19 @@ impl Provider {
                 "Using hinted metadata strategy: {} {}",
                 hint_type, hint.url
             ));
-            match hint_type {
-                "ICY" => {
-                    if !(self.skip_audio_icy && hint.url == stream_url)
-                        && try_icy(&hint.url).is_ok()
-                    {
-                        on_strategy_resolved(StrategyHint {
-                            r#type: hint_type.to_string(),
-                            url: hint.url.clone(),
-                        });
-                        return Ok(());
-                    }
+            let resolved = match hint_type {
+                "ICY" if !self.skip_audio_icy || hint.url != stream_url => {
+                    try_icy(&hint.url).is_ok()
                 }
-                "JSON" => {
-                    if try_json(&hint.url).is_ok() {
-                        on_strategy_resolved(StrategyHint {
-                            r#type: hint_type.to_string(),
-                            url: hint.url.clone(),
-                        });
-                        return Ok(());
-                    }
-                }
-                _ => {}
+                "JSON" => try_json(&hint.url).is_ok(),
+                _ => false,
+            };
+            if resolved {
+                on_strategy_resolved(StrategyHint {
+                    r#type: hint_type.to_string(),
+                    url: hint.url.clone(),
+                });
+                return Ok(());
             }
         }
 

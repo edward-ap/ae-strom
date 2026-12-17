@@ -1,6 +1,6 @@
 # Æ Strøm
 
-Compact native Rust radio with Tæt UI and a Tauri WebView. Technical project/crate: ae-strom / ae_strom, version 0.1.2.
+Compact native Rust radio with Tæt UI and a Tauri WebView. See the [architecture and module map](docs/ARCHITECTURE.md) and [changelog](CHANGELOG.md).
 
 ## Download for Windows
 
@@ -71,7 +71,7 @@ cargo test --release --locked --doc
 cargo clippy --release --locked --all-targets
 ```
 
-`npm test` runs syntax, public types, vendor integrity and synthetic browser tests at 100/150% scaling, including favicon transparency. Playwright Chromium is a **development test browser**, separate from the Windows WebView2 runtime. Existing inherited Clippy warnings are documented; `-D warnings` is not currently a passing gate.
+`npm test` runs syntax, public types, vendor integrity and synthetic browser tests at 100/150% scaling, including favicon transparency. Playwright Chromium is a **development test browser**, separate from the Windows WebView2 runtime.
 
 Browser preview is `npm run preview` and uses fake data. Optional native `.ps1` acceptance scripts are described in [BUILD.md](docs/BUILD.md); run them only where script policy permits. They are not required for Cargo compilation or the browser suite. Do not change or bypass Execution Policy to run them. The clone verification used no real radio or personal profile; macOS/native OS-input parity is not claimed.
 
@@ -127,7 +127,7 @@ Equalizer:
 
 When stopped without an error, the ticker shows **-= Æ Strøm =-** centered and still. Connection/reconnection messages, errors and playing track titles retain the normal ticker behavior.
 
-- A–Z banks with ten slots; active playback and Settings browsing are separate.
+- Settings opens on the current playback bank. Browsing A–Z banks leaves playback unchanged. Number keys (including the numeric keypad) select a slot in the visible Settings bank. With Settings hidden, they use the playback bank.
 - Play/Stop, volume/mute, scrolling title and full-title Ctrl+C outside editors.
 - Ten-band EQ/preamp, custom presets and per-station assignments.
 - Frameless always-on-top window with noninteractive chrome drag and compact mode preserving state/drafts.

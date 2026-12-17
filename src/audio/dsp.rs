@@ -184,15 +184,13 @@ impl SpectrumAnalyzer {
     /// Applies Hann windowing, calculates magnitudes per frequency band,
     /// normalizes relative to peak, and smooths with attack/release characteristics.
     fn analyze_block(&mut self) {
-        let mut input: Vec<f32> = self
-            .buffer
-            .iter()
-            .zip(self.window.iter())
-            .map(|(s, w)| s * w)
-            .collect();
+        // The next block overwrites every sample before another FFT.
+        for (sample, weight) in self.buffer.iter_mut().zip(&self.window) {
+            *sample *= weight;
+        }
 
         self.plan
-            .process_with_scratch(&mut input, &mut self.spectrum, &mut self.scratch)
+            .process_with_scratch(&mut self.buffer, &mut self.spectrum, &mut self.scratch)
             .ok();
 
         let mut band_peak = [0.0f32; 5];

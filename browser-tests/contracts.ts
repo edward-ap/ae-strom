@@ -2,7 +2,9 @@ import { Button,IconButton,Panel,Form,TextInput,SelectInput,TrackBar,ScrollingLa
 import { createRadioUI } from '../web/radio.js';
 import type { Bridge,Action } from '../web/contracts.js';
 declare const bridge:Bridge;
-createRadioUI(document.body,bridge);
+const ui = createRadioUI(document.body,bridge);
+const compact:Promise<import('../web/contracts.js').LayoutResult | undefined> = ui.setCompact(true);
+const closePanel:typeof compact = ui.showPanel(null);
 const input=new TextInput({name:'url',inputType:'text',spellcheck:false,autocomplete:'off'});
 new Form().row(new Button({text:'1'}),input,new SelectInput({valueField:'name',textField:'name'}));
 const track=new TrackBar({min:-15,max:15,orientation:'vertical',value:0});track.value.set(2,{silent:true});

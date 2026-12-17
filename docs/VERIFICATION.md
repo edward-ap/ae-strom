@@ -864,3 +864,30 @@ plus work-area, selected-edge and strip-anchor geometry assertions:
 - local-data/native-smoke-20261110-154909-838/native-ui.json
 - local-data/native-smoke-20261110-154932-515/native-ui.json
 No live audio or physical OS-input testing is implied.
+
+## Windows release 0.1.4 — Internal cleanup & reliability, 2026-12-17
+
+The locked offline publication build used Rust 1.96.0 and the path remapping
+in scripts/release-cargo.js. All 115 Rust tests and 7 documentation tests passed.
+Clippy passed with warnings denied. The synthetic browser suite passed 124 tests
+at 100% and 150% scale. Before and after screenshots matched for the idle strip,
+Settings, EQ and compact mode at both scale factors.
+
+The ICY console fixture now sends the exact length of its first fragmented
+response to distinguish a clean HTTP end from a Windows connection reset.
+The second stream stays open. Twelve repeated runs of the two console tests
+passed after this change.
+
+Both staged Windows x64 executables report version 0.1.4 and passed the static
+personal-path, credential-pattern and CodeView checks.
+
+- ae-strom.exe (19044864 bytes) SHA-256 `5ca66c8b1ffd6f91341301308a3f07ce7ab24bc5d7f17428a4a9d56e3a17a129`
+- icy_peek.exe (4155392 bytes) SHA-256 `e5d5128d467c94aaf1e7bd1a9beafe7341959a6ec2ecfa2594d22419150cccd9`
+
+The staged player passed all 40 native WebView2 checks in a fresh fake profile,
+including compact expansion and strip anchoring. This run used no audio device
+or physical OS input. Live playback and macOS were not tested.
+
+Only the root package version changed in Cargo.lock. The license archive retains
+the 359-component inventory and all five application, framework and font notices
+from 0.1.3. The release includes BUILD_INFO.json and SHA256SUMS.txt.

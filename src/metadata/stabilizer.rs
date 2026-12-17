@@ -2,7 +2,7 @@
 ///
 /// Used to deduplicate metadata updates and avoid redundant UI refreshes
 /// when the same title is received multiple times.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct TitleStabilizer {
     current_title: String,
 }
@@ -10,9 +10,7 @@ pub struct TitleStabilizer {
 impl TitleStabilizer {
     /// Create a new title stabilizer with an empty initial state.
     pub fn new() -> Self {
-        Self {
-            current_title: String::new(),
-        }
+        Self::default()
     }
 
     /// Process a new raw title. Returns Some(clean) if non-empty and different.

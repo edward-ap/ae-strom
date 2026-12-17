@@ -187,11 +187,14 @@ impl Controller {
         let worker = thread::Builder::new()
             .name("radio-controller".into())
             .spawn(move || {
-                let publish = |core: &Core| {
+                // One snapshot per revision. The single WebView receives successful
+                // commands in the reply and unsolicited changes via radio-state.
+                let capture = |core: &Core| {
                     let snapshot = core.snapshot();
                     *shared.write().unwrap() = snapshot.clone();
-                    sink(Update::State(Box::new(snapshot)));
+                    snapshot
                 };
+                let publish = |core: &Core| sink(Update::State(Box::new(capture(core))));
                 let mut tick = Instant::now();
                 loop {
                     match rx.recv_timeout(Duration::from_millis(if core.requested {
@@ -202,11 +205,21 @@ impl Controller {
                         Ok(Message::Action(action, reply)) => {
                             let result = core.action(action);
                             core.revision += 1;
-                            if let Err(ref e) = result {
-                                core.error = Some(e.clone());
+                            match result {
+                                Ok(()) => {
+                                    if let Err(mpsc::SendError(Ok(snapshot))) =
+                                        reply.send(Ok(capture(&core)))
+                                    {
+                                        // A dropped receiver must not swallow a committed action.
+                                        sink(Update::State(Box::new(snapshot)));
+                                    }
+                                }
+                                Err(error) => {
+                                    core.error = Some(error.clone());
+                                    publish(&core);
+                                    let _ = reply.send(Err(error));
+                                }
                             }
-                            publish(&core);
-                            let _ = reply.send(result.map(|_| core.snapshot()));
                         }
                         Ok(Message::Metadata {
                             generation,
@@ -844,6 +857,39 @@ mod tests {
             .unwrap()
             .unwrap()
     }
+    #[test]
+    fn action_state_is_delivered_once_and_rejections_still_publish() {
+        let dir = std::env::temp_dir().join(format!("strom-delivery-{}", SystemTimeTag::next()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let c = Controller::start(
+            dir.join("config.json"),
+            PlaybackMode::Fake,
+            Arc::new(move |event| {
+                if let Update::State(state) = event {
+                    tx.send(state).unwrap();
+                }
+            }),
+        )
+        .unwrap();
+        let reply = act(&c, Action::SetVolume { volume: 37 });
+        assert_eq!(c.snapshot().revision, reply.revision);
+        assert_eq!(c.snapshot().volume, 37);
+        assert!(rx.try_recv().is_err());
+        let rejected = c
+            .submit(Action::SelectStation { bank: 26, slot: 0 })
+            .unwrap();
+        let error = rejected
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap_err();
+        let event = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(event.revision, reply.revision + 1);
+        assert_eq!(event.error, Some(error));
+        c.shutdown().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn fake_actions_preserve_stopped_selection_and_persist_mute() {
         let (c, dir) = fixture();
